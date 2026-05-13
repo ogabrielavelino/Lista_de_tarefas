@@ -2,10 +2,9 @@ import { createContext, useContext, useCallback, useEffect, useState } from 'rea
 import { supabase } from '../utils/supabase';
 import { calculateTaskXP, getCurrentLevel, calculateStreak, checkBadges } from '../utils/gamification';
 import { XP_REWARDS } from '../utils/constants';
+import { useAuth } from './AuthContext';
 
 const TaskContext = createContext();
-
-const GAMIFICATION_ID = '00000000-0000-0000-0000-000000000000';
 
 export function useTaskContext() {
   const context = useContext(TaskContext);
@@ -14,6 +13,9 @@ export function useTaskContext() {
 }
 
 export function TaskProvider({ children }) {
+  const { user } = useAuth();
+  const userId = user?.id;
+
   const [tasks, setTasks] = useState([]);
   const [gamification, setGamification] = useState({
     totalXP: 0,
@@ -29,19 +31,19 @@ export function TaskProvider({ children }) {
   const [levelUp, setLevelUp] = useState(null);
   const [xpGained, setXpGained] = useState(null);
 
-  // Carregar dados do Supabase
   useEffect(() => {
+    if (!userId) return;
+
     async function loadData() {
       try {
-        // Carregar tarefas
         const { data: tasksData, error: tasksError } = await supabase
           .from('tasks')
           .select('*')
+          .eq('user_id', userId)
           .order('created_at', { ascending: false });
 
         if (tasksError) throw tasksError;
 
-        // Converter snake_case para camelCase
         const formattedTasks = tasksData.map(t => ({
           id: t.id,
           title: t.title,
@@ -55,11 +57,10 @@ export function TaskProvider({ children }) {
 
         setTasks(formattedTasks);
 
-        // Carregar gamificação
         const { data: gamifData, error: gamifError } = await supabase
           .from('gamification')
           .select('*')
-          .eq('id', GAMIFICATION_ID)
+          .eq('user_id', userId)
           .single();
 
         if (gamifError && gamifError.code !== 'PGRST116') throw gamifError;
@@ -72,50 +73,79 @@ export function TaskProvider({ children }) {
             completionDates: gamifData.completion_dates,
             totalCompleted: gamifData.total_completed,
           };
-          
-          // Recalcular streak
+
           const currentStreak = calculateStreak(formattedGamif.completionDates);
           if (currentStreak !== formattedGamif.streak) {
             formattedGamif.streak = currentStreak;
             await saveGamification(formattedGamif);
           }
-          
+
           setGamification(formattedGamif);
+        } else {
+          const initial = {
+            totalXP: 0,
+            streak: 0,
+            badges: [],
+            completionDates: [],
+            totalCompleted: 0,
+          };
+          setGamification(initial);
+          await saveGamification(initial);
         }
       } catch (error) {
-        console.error('Erro ao carregar dados do Supabase:', error);
+        console.error('Erro ao carregar dados:', error);
       } finally {
         setLoading(false);
       }
     }
 
     loadData();
-  }, []);
+  }, [userId]);
 
   const saveGamification = async (newData) => {
+    if (!userId) return;
     try {
-      const { error } = await supabase
+      const { data: existing } = await supabase
         .from('gamification')
-        .update({
-          total_xp: newData.totalXP,
-          streak: newData.streak,
-          badges: newData.badges,
-          completion_dates: newData.completionDates,
-          total_completed: newData.totalCompleted,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', GAMIFICATION_ID);
+        .select('id')
+        .eq('user_id', userId)
+        .single();
 
-      if (error) throw error;
+      if (existing) {
+        await supabase
+          .from('gamification')
+          .update({
+            total_xp: newData.totalXP,
+            streak: newData.streak,
+            badges: newData.badges,
+            completion_dates: newData.completionDates,
+            total_completed: newData.totalCompleted,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('user_id', userId);
+      } else {
+        await supabase
+          .from('gamification')
+          .insert({
+            id: crypto.randomUUID(),
+            user_id: userId,
+            total_xp: newData.totalXP,
+            streak: newData.streak,
+            badges: newData.badges,
+            completion_dates: newData.completionDates,
+            total_completed: newData.totalCompleted,
+          });
+      }
     } catch (error) {
       console.error('Erro ao salvar gamificação:', error);
     }
   };
 
-  // Criar tarefa
   const addTask = useCallback(async (taskData) => {
+    if (!userId) return;
     const newTask = {
       id: crypto.randomUUID(),
+      user_id: userId,
       title: taskData.title,
       category: taskData.category,
       priority: taskData.priority,
@@ -129,7 +159,6 @@ export function TaskProvider({ children }) {
       const { error } = await supabase.from('tasks').insert(newTask);
       if (error) throw error;
 
-      // Atualizar estado local
       const localTask = {
         ...taskData,
         id: newTask.id,
@@ -141,7 +170,6 @@ export function TaskProvider({ children }) {
 
       setTasks(prev => [localTask, ...prev]);
 
-      // Verificar badges
       const updatedTasks = [localTask, ...tasks];
       const { earned, newBadges } = checkBadges(updatedTasks, gamification);
       if (newBadges.length > 0) {
@@ -153,7 +181,7 @@ export function TaskProvider({ children }) {
         };
         setGamification(updatedGamif);
         await saveGamification(updatedGamif);
-        
+
         setNewBadge(newBadges[0]);
         setXpGained(bonusXP);
         setTimeout(() => setXpGained(null), 2500);
@@ -161,9 +189,8 @@ export function TaskProvider({ children }) {
     } catch (error) {
       console.error('Erro ao adicionar tarefa:', error);
     }
-  }, [tasks, gamification]);
+  }, [userId, tasks, gamification]);
 
-  // Marcar como concluída / desfazer
   const toggleTask = useCallback(async (taskId) => {
     const task = tasks.find(t => t.id === taskId);
     if (!task) return;
@@ -179,14 +206,12 @@ export function TaskProvider({ children }) {
 
       if (error) throw error;
 
-      // Atualizar localmente
-      const updatedTasks = tasks.map(t => 
+      const updatedTasks = tasks.map(t =>
         t.id === taskId ? { ...t, completed: newCompletedStatus, completedAt } : t
       );
       setTasks(updatedTasks);
 
       if (newCompletedStatus) {
-        // Marcando como concluída → ganhar XP
         const xp = calculateTaskXP(task);
         const today = new Date().toISOString().split('T')[0];
         const oldLevel = getCurrentLevel(gamification.totalXP);
@@ -195,14 +220,12 @@ export function TaskProvider({ children }) {
         const newStreak = calculateStreak(newCompletionDates);
         let totalNewXP = xp;
 
-        // Bônus de streak
         if (newStreak === 3 && gamification.streak < 3) totalNewXP += XP_REWARDS.streak_3;
         if (newStreak === 7 && gamification.streak < 7) totalNewXP += XP_REWARDS.streak_7;
 
         const newTotalXP = gamification.totalXP + totalNewXP;
         const newLevel = getCurrentLevel(newTotalXP);
 
-        // Verificar badges
         const { earned, newBadges } = checkBadges(updatedTasks, {
           ...gamification,
           streak: newStreak,
@@ -229,12 +252,10 @@ export function TaskProvider({ children }) {
         setXpGained(totalNewXP);
         setTimeout(() => setXpGained(null), 2500);
 
-        // Level up!
         if (newLevel.level > oldLevel.level) {
           setTimeout(() => setLevelUp(newLevel), 400);
         }
       } else {
-        // Desmarcando → remover XP
         const xp = calculateTaskXP(task);
         const updatedGamif = {
           ...gamification,
@@ -249,7 +270,6 @@ export function TaskProvider({ children }) {
     }
   }, [tasks, gamification]);
 
-  // Excluir tarefa
   const deleteTask = useCallback(async (taskId) => {
     try {
       const { error } = await supabase.from('tasks').delete().eq('id', taskId);
@@ -260,7 +280,6 @@ export function TaskProvider({ children }) {
     }
   }, []);
 
-  // Resetar progresso
   const resetProgress = useCallback(async () => {
     const initialGamif = {
       totalXP: 0,
@@ -273,22 +292,17 @@ export function TaskProvider({ children }) {
     try {
       await saveGamification(initialGamif);
       setGamification(initialGamif);
-      
-      // Opcional: deletar todas as tarefas também? 
-      // Por enquanto vamos apenas zerar o progresso de gamificação
     } catch (error) {
       console.error('Erro ao resetar progresso:', error);
     }
-  }, []);
+  }, [userId]);
 
-  // Tarefas filtradas
   const filteredTasks = tasks.filter(task => {
     if (filter === 'pendentes') return !task.completed;
     if (filter === 'concluidas') return task.completed;
     return true;
   });
 
-  // Progresso do dia
   const completedCount = tasks.filter(t => t.completed).length;
   const totalCount = tasks.length;
   const progressPercentage = totalCount === 0 ? 0 : Math.round((completedCount / totalCount) * 100);
